@@ -3,6 +3,8 @@ import os
 import tempfile
 import traceback
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
@@ -60,6 +62,46 @@ class AccessTests(unittest.TestCase):
         self.send.reset_mock()
         self.assertEqual(self.ingest().status_code, 200)
         self.send.assert_not_called()
+
+    def test_overlapping_ingest_does_not_duplicate_delivery(self):
+        entered, release = Event(), Event()
+
+        def send_once(*args, **kwargs):
+            entered.set()
+            if not release.wait(timeout=5):
+                raise RuntimeError("test timeout")
+
+        self.send.side_effect = send_once
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(self.ingest)
+            try:
+                self.assertTrue(entered.wait(timeout=5))
+                other = bot.app.test_client().post(
+                    "/ingest", headers={"X-Ingest-Secret": bot.INGEST_SECRET},
+                    json={"source_id": "one", "subject": "НОВОСТИ", "body": "Synthetic"})
+                self.assertEqual(other.status_code, 503)
+            finally:
+                release.set()
+            self.assertEqual(future.result(timeout=5).status_code, 200)
+        self.assertCountEqual(self.recipients(), [101, 102])
+        self.send.reset_mock()
+        self.assertEqual(self.ingest().status_code, 200)
+        self.send.assert_not_called()
+
+    def test_pending_delivery_respects_disabled_notifications_and_topics(self):
+        self.send.side_effect = RuntimeError("synthetic failure")
+        self.assertEqual(self.ingest().status_code, 503)
+        self.send.reset_mock()
+        self.send.side_effect = None
+        with closing(bot.db()) as con:
+            con.execute("UPDATE subscribers SET enabled=0 WHERE chat_id=101")
+            con.execute("UPDATE subscribers SET news=0 WHERE chat_id=102")
+            con.commit()
+        self.assertEqual(self.ingest().status_code, 200)
+        self.send.assert_not_called()
+        with closing(bot.db()) as con:
+            statuses = dict(con.execute("SELECT chat_id,status FROM deliveries").fetchall())
+        self.assertEqual(statuses, {101: "skipped", 102: "skipped"})
 
     def test_invalid_chat_user_pair_is_not_delivered(self):
         with closing(bot.db()) as con:

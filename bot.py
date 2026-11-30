@@ -3,6 +3,7 @@ import hmac
 import logging
 import os
 import sqlite3
+from threading import Lock
 from contextlib import closing
 from pathlib import Path
 
@@ -25,6 +26,9 @@ if not BOT_TOKEN or not WEBHOOK_SECRET or not INGEST_SECRET:
     raise RuntimeError("Задайте BOT_TOKEN, WEBHOOK_SECRET, INGEST_SECRET в Bothost")
 
 app = Flask(__name__)
+# Bothost starts a single threaded Flask process. Never send concurrently
+# from overlapping Gmail requests; return a retryable status instead.
+_ingest_lock = Lock()
 
 
 def db():
@@ -405,6 +409,15 @@ def ingest():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"error": "JSON expected"}), 400
+    if not _ingest_lock.acquire(blocking=False):
+        return jsonify({"ok": False, "error": "delivery busy; retry"}), 503
+    try:
+        return ingest_serial(data)
+    finally:
+        _ingest_lock.release()
+
+
+def ingest_serial(data):
     source_id = str(data.get("source_id", ""))[:256].strip()
     subject = str(data.get("subject", ""))[:300].strip()
     body = str(data.get("body", ""))[:120000].strip()
@@ -458,8 +471,14 @@ def ingest():
     failures = []
     for recipient in recipients:
         chat_id = recipient["chat_id"]
-        # Re-check current authorization, including rows queued before access was revoked.
-        if recipient["user_id"] != chat_id or not authorized(recipient["user_id"]):
+        # Re-check current subscription as well as authorization on every retry.
+        with closing(db()) as con:
+            current = con.execute("SELECT * FROM subscribers WHERE chat_id=?",
+                                  (chat_id,)).fetchone()
+        eligible = (current is not None and current["user_id"] == chat_id
+                    and authorized(current["user_id"])
+                    and (is_test or (current["enabled"] and current[item["kind"]])))
+        if not eligible:
             if not is_test:
                 with closing(db()) as con:
                     con.execute("UPDATE deliveries SET status='skipped' "

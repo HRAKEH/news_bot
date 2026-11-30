@@ -1,0 +1,88 @@
+"""Offline security regression checks: no real mail or Telegram calls."""
+import os
+import tempfile
+import traceback
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+import requests
+
+with patch.dict(os.environ, {"BOT_TOKEN": "offline-token", "WEBHOOK_SECRET": "offline-webhook",
+                             "INGEST_SECRET": "offline-ingest", "ALLOWED_IDS": "101,102"}):
+    import bot
+
+
+class AccessTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.stack = patch.multiple(bot, DB_PATH=Path(self.temp.name) / "test.sqlite",
+                                    ALLOWED_IDS={101, 102})
+        self.stack.start()
+        self.addCleanup(self.stack.stop)
+        bot.init_db()
+        self.assertTrue(bot.register_user(101, 101))
+        self.assertTrue(bot.register_user(102, 102))
+        self.client = bot.app.test_client()
+        self.sender = patch.object(bot, "send_long")
+        self.send = self.sender.start()
+        self.addCleanup(self.sender.stop)
+
+    def ingest(self, source="one", test=False):
+        return self.client.post("/ingest", headers={"X-Ingest-Secret": bot.INGEST_SECRET},
+                                json={"source_id": source, "subject": "НОВОСТИ",
+                                      "body": "Synthetic message", "test": test})
+
+    def recipients(self):
+        return [c.args[0] for c in self.send.call_args_list]
+
+    def test_revoked_subscriber_not_in_new_or_test_delivery(self):
+        bot.ALLOWED_IDS.remove(102)
+        self.assertEqual(self.ingest().status_code, 200)
+        self.assertEqual(self.recipients(), [101])
+        self.send.reset_mock()
+        self.assertEqual(self.ingest(test=True).status_code, 200)
+        self.assertEqual(self.recipients(), [101])
+
+    def test_revoked_subscriber_not_in_pending_retry(self):
+        self.send.side_effect = RuntimeError("synthetic failure")
+        self.assertEqual(self.ingest().status_code, 503)
+        self.send.side_effect = None
+        self.send.reset_mock()
+        bot.ALLOWED_IDS.remove(102)
+        self.assertEqual(self.ingest().status_code, 200)
+        self.assertEqual(self.recipients(), [101])
+        with closing(bot.db()) as con:
+            statuses = dict(con.execute("SELECT chat_id,status FROM deliveries").fetchall())
+        self.assertEqual(statuses, {101: "delivered", 102: "skipped"})
+        self.send.reset_mock()
+        self.assertEqual(self.ingest().status_code, 200)
+        self.send.assert_not_called()
+
+    def test_invalid_chat_user_pair_is_not_delivered(self):
+        with closing(bot.db()) as con:
+            con.execute("UPDATE subscribers SET user_id=101 WHERE chat_id=102")
+            con.commit()
+        self.assertEqual(self.ingest().status_code, 200)
+        self.assertEqual(self.recipients(), [101])
+
+    def test_invalid_ingest_secret_rejected(self):
+        result = self.client.post("/ingest", json={"source_id": "one", "subject": "НОВОСТИ"})
+        self.assertEqual(result.status_code, 403)
+        self.send.assert_not_called()
+
+    def test_network_exception_does_not_expose_token_in_traceback(self):
+        with patch.object(bot.requests, "post", side_effect=requests.RequestException(
+                "https://api.telegram.org/bot" + bot.BOT_TOKEN + "/sendMessage")):
+            try:
+                bot.api("sendMessage")
+            except RuntimeError:
+                self.assertNotIn(bot.BOT_TOKEN, traceback.format_exc())
+            else:
+                self.fail("Expected RuntimeError")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -124,10 +124,27 @@ function testLatestEmail() {
 
 // Фоновая синхронизация новых писем.
 function checkMail() {
-  const start = Number(conf_('MAIL_START_AT'));
-  for (const message of getEmails_()) {
-    if (message.getDate().getTime() < start) continue;
-    sendToBot_(message, false);
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) return;
+  try {
+    const start = Number(conf_('MAIL_START_AT'));
+    if (!Number.isFinite(start) || start <= 0) {
+      throw new Error('Некорректное свойство MAIL_START_AT');
+    }
+    let failures = 0;
+    for (const message of getEmails_()) {
+      if (message.getDate().getTime() < start) continue;
+      try {
+        sendToBot_(message, false);
+      } catch (error) {
+        // Do not stop processing newer mail. The server deduplicates successful deliveries.
+        failures++;
+        Logger.log('Ошибка доставки; письмо будет повторно проверено.');
+      }
+    }
+    if (failures) throw new Error('Не доставлено писем: ' + failures);
+  } finally {
+    lock.releaseLock();
   }
 }
 

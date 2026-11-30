@@ -77,9 +77,10 @@ def api(method, **data):
         response.raise_for_status()
         payload = response.json()
     except Exception as exc:
-        raise RuntimeError("Ошибка связи с Telegram: " + str(exc)) from exc
-    if not payload.get("ok"):
-        raise RuntimeError("Telegram " + method + ": " + str(payload.get("description")))
+        # requests exceptions can include the token-bearing URL. Never chain them.
+        raise RuntimeError("Ошибка связи с Telegram: " + type(exc).__name__) from None
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        raise RuntimeError("Telegram " + method + ": запрос отклонён")
     return payload.get("result")
 
 
@@ -434,7 +435,9 @@ def ingest():
         if is_new:
             for subscriber in con.execute("SELECT * FROM subscribers").fetchall():
                 status_value = (
-                    "pending" if subscriber["enabled"] and subscriber[kind] else "skipped"
+                    "pending" if (subscriber["chat_id"] == subscriber["user_id"]
+                                  and authorized(subscriber["user_id"])
+                                  and subscriber["enabled"] and subscriber[kind]) else "skipped"
                 )
                 con.execute(
                     "INSERT OR IGNORE INTO deliveries (news_id,chat_id,status)"
@@ -443,16 +446,27 @@ def ingest():
                 )
         con.commit()
         if is_test:
-            recipients = con.execute("SELECT chat_id FROM subscribers").fetchall()
+            recipients = con.execute("SELECT chat_id,user_id FROM subscribers").fetchall()
         else:
             recipients = con.execute(
-                "SELECT chat_id FROM deliveries WHERE news_id=? AND status='pending'",
+                "SELECT d.chat_id,s.user_id FROM deliveries AS d "
+                "LEFT JOIN subscribers AS s ON s.chat_id=d.chat_id "
+                "WHERE d.news_id=? AND d.status='pending'",
                 (item["id"],)
             ).fetchall()
     sent = 0
     failures = []
     for recipient in recipients:
         chat_id = recipient["chat_id"]
+        # Re-check current authorization, including rows queued before access was revoked.
+        if recipient["user_id"] != chat_id or not authorized(recipient["user_id"]):
+            if not is_test:
+                with closing(db()) as con:
+                    con.execute("UPDATE deliveries SET status='skipped' "
+                                "WHERE news_id=? AND chat_id=? AND status='pending'",
+                                (item["id"], chat_id))
+                    con.commit()
+            continue
         try:
             send_long(chat_id, ("🧪 Тестовая пересылка\n\n" if is_test else "") +
                       message_text(item))

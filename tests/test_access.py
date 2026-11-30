@@ -103,6 +103,37 @@ class AccessTests(unittest.TestCase):
             statuses = dict(con.execute("SELECT chat_id,status FROM deliveries").fetchall())
         self.assertEqual(statuses, {101: "skipped", 102: "skipped"})
 
+    def webhook(self, data):
+        return self.client.post("/webhook", headers={
+            "X-Telegram-Bot-Api-Secret-Token": bot.WEBHOOK_SECRET}, json=data)
+
+    def test_webhook_failure_can_retry_and_success_deduplicates(self):
+        with patch.object(bot, "process_update", side_effect=[RuntimeError("offline"), None]) as process:
+            update = {"update_id": 17}
+            self.assertEqual(self.webhook(update).status_code, 500)
+            self.assertEqual(self.webhook(update).status_code, 200)
+            self.assertTrue(self.webhook(update).get_json()["duplicate"])
+            self.assertEqual(process.call_count, 2)
+
+    def test_retry_after_toggle_does_not_reverse_setting(self):
+        update = {"update_id": 18, "callback_query": {
+            "id": "synthetic", "data": "notify", "from": {"id": 101},
+            "message": {"chat": {"id": 101, "type": "private"}}}}
+        def enabled():
+            with closing(bot.db()) as con:
+                return con.execute("SELECT enabled FROM subscribers WHERE chat_id=101").fetchone()[0]
+        with patch.object(bot, "api", side_effect=RuntimeError("expired callback")), \
+             patch.object(bot, "clear_ui"), \
+             patch.object(bot, "answer_panel", side_effect=[RuntimeError("send failed"), None]) as answer:
+            self.assertEqual(self.webhook(update).status_code, 500)
+            self.assertEqual(enabled(), 0)
+            self.assertEqual(self.webhook(update).status_code, 200)
+            self.assertEqual(enabled(), 0)
+            self.assertTrue(self.webhook(update).get_json()["duplicate"])
+            self.assertEqual(answer.call_count, 2)
+        with closing(bot.db()) as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM update_effects").fetchone()[0], 0)
+
     def test_invalid_chat_user_pair_is_not_delivered(self):
         with closing(bot.db()) as con:
             con.execute("UPDATE subscribers SET user_id=101 WHERE chat_id=102")

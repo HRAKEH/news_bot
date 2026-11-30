@@ -29,6 +29,7 @@ app = Flask(__name__)
 # Bothost starts a single threaded Flask process. Never send concurrently
 # from overlapping Gmail requests; return a retryable status instead.
 _ingest_lock = Lock()
+_update_lock = Lock()
 
 
 def db():
@@ -63,6 +64,9 @@ def init_db():
             PRIMARY KEY (news_id, chat_id)
         );
         CREATE TABLE IF NOT EXISTS updates_seen (
+            update_id INTEGER PRIMARY KEY
+        );
+        CREATE TABLE IF NOT EXISTS update_effects (
             update_id INTEGER PRIMARY KEY
         );
         CREATE TABLE IF NOT EXISTS ui_messages (
@@ -286,6 +290,21 @@ def status(chat_id, callback):
     )
 
 
+def toggle_setting(update_id, chat_id, field):
+    """Commit a toggle and its retry marker in the same SQLite transaction."""
+    if field not in {"enabled", "chem", "news"}:
+        raise ValueError("Unknown setting")
+    with closing(db()) as con:
+        with con:
+            claimed = con.execute(
+                "INSERT OR IGNORE INTO update_effects (update_id) VALUES (?)",
+                (update_id,)
+            )
+            if claimed.rowcount:
+                con.execute(f"UPDATE subscribers SET {field}=1-{field} WHERE chat_id=?",
+                            (chat_id,))
+
+
 def process_update(update):
     callback = update.get("callback_query")
     message = (callback or {}).get("message") or update.get("message") or {}
@@ -306,7 +325,12 @@ def process_update(update):
     if not register_user(chat_id, user_id):
         return
     if callback:
-        api("answerCallbackQuery", callback_query_id=callback["id"])
+        # Callback answers can expire before a webhook retry. They must not
+        # prevent the actual action from completing.
+        try:
+            api("answerCallbackQuery", callback_query_id=callback["id"])
+        except RuntimeError:
+            log.warning("Не удалось подтвердить callback; продолжаем обработку")
         clear_ui(chat_id)
         action = callback.get("data") or ""
         if action == "home":
@@ -318,20 +342,10 @@ def process_update(update):
         elif action == "topics":
             topics(chat_id, callback)
         elif action == "notify":
-            with closing(db()) as con:
-                con.execute(
-                    "UPDATE subscribers SET enabled=1-enabled WHERE chat_id=?",
-                    (chat_id,)
-                )
-                con.commit()
+            toggle_setting(update["update_id"], chat_id, "enabled")
             answer_panel(chat_id, "🔔 Настройка уведомлений обновлена.", callback=callback)
         elif action in ("chem", "news"):
-            with closing(db()) as con:
-                con.execute(
-                    f"UPDATE subscribers SET {action}=1-{action} WHERE chat_id=?",
-                    (chat_id,)
-                )
-                con.commit()
+            toggle_setting(update["update_id"], chat_id, action)
             topics(chat_id, callback)
         elif action.startswith("arc:"):
             try:
@@ -373,23 +387,29 @@ def telegram_webhook():
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or not isinstance(data.get("update_id"), int):
         return jsonify({"error": "bad update"}), 400
-    update_id = data["update_id"]
-    with closing(db()) as con:
-        found = con.execute(
-            "SELECT 1 FROM updates_seen WHERE update_id=?", (update_id,)
-        ).fetchone()
+    if not _update_lock.acquire(blocking=False):
+        return jsonify({"ok": False, "error": "update busy; retry"}), 503
+    try:
+        update_id = data["update_id"]
+        with closing(db()) as con:
+            found = con.execute(
+                "SELECT 1 FROM updates_seen WHERE update_id=?", (update_id,)
+            ).fetchone()
         if found:
             return jsonify({"ok": True, "duplicate": True})
-        con.execute(
-            "INSERT INTO updates_seen (update_id) VALUES (?)", (update_id,)
-        )
-        con.commit()
-    try:
-        process_update(data)
-    except Exception:
-        log.exception("Ошибка Telegram update_id=%s", update_id)
-        return jsonify({"ok": False, "error": "handler failed"}), 500
-    return jsonify({"ok": True})
+        try:
+            process_update(data)
+            with closing(db()) as con:
+                with con:
+                    con.execute("INSERT OR IGNORE INTO updates_seen (update_id) VALUES (?)",
+                                (update_id,))
+                    con.execute("DELETE FROM update_effects WHERE update_id=?", (update_id,))
+        except Exception:
+            log.exception("Ошибка Telegram update_id=%s", update_id)
+            return jsonify({"ok": False, "error": "handler failed"}), 500
+        return jsonify({"ok": True})
+    finally:
+        _update_lock.release()
 
 
 def kind_for(subject):
